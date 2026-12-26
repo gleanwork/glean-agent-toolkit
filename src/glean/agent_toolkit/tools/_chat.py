@@ -35,18 +35,36 @@ class ChatResult(BaseModel):
     sources: list[dict[str, Any]]
 
 
+def _message_texts(response: Any, message_type: str) -> list[str]:
+    """Collect the text of the GLEAN_AI-authored messages of one type.
+
+    A message without a type is ``CONTENT``, the API's default.
+    """
+    return [
+        text
+        for msg in getattr(response, "messages", None) or []
+        if getattr(msg, "author", None) == "GLEAN_AI"
+        and (getattr(msg, "message_type", None) or "CONTENT") == message_type
+        for frag in getattr(msg, "fragments", None) or []
+        if (text := getattr(frag, "text", None))
+    ]
+
+
+def _raise_for_error(response: Any) -> None:
+    """Raise when the response carries an ``ERROR`` message.
+
+    The API answers HTTP 200 and describes a failure while processing the
+    request in a message of this type, so the SDK raises nothing.
+    """
+    for msg in getattr(response, "messages", None) or []:
+        if getattr(msg, "message_type", None) == "ERROR":
+            detail = " ".join(_message_texts(response, "ERROR"))
+            raise RuntimeError(f"Glean Assistant could not answer: {detail or 'no details given'}")
+
+
 def _extract_answer(response: Any) -> str:
-    """Extract the answer text from GLEAN_AI-authored message fragments."""
-    messages = getattr(response, "messages", None) or []
-    fragments: list[str] = []
-    for msg in messages:
-        author = getattr(msg, "author", None)
-        if author == "GLEAN_AI":
-            for frag in getattr(msg, "fragments", []) or []:
-                text = getattr(frag, "text", None)
-                if text:
-                    fragments.append(text)
-    return "\n".join(f for f in fragments if f).strip()
+    """Extract the answer text, leaving out progress updates and other messages."""
+    return "\n".join(_message_texts(response, "CONTENT")).strip()
 
 
 def _iter_citations(msg: Any) -> list[Any]:
@@ -104,6 +122,7 @@ async def _create_chat_async(client: Glean, *, message: str) -> Any:
 
 def _shape_chat_response(response: Any) -> dict[str, Any]:
     """Shape a ``ChatResponse`` into the ``ChatResult`` payload."""
+    _raise_for_error(response)
     answer = _extract_answer(response)
     sources = _extract_sources(response)
     return ChatResult(answer=answer, sources=sources).model_dump()
