@@ -163,6 +163,45 @@ def test_glean_chat_extracts_fragments() -> None:
     assert "fragment text" in result["result"]["answer"]
 
 
+def _typed_response(*messages: tuple[str, str]) -> object:
+    """Build a real SDK response from (message type, text) pairs."""
+    return models.ChatResponse(
+        messages=[
+            _ChatMessage(
+                author="GLEAN_AI",
+                message_type=message_type,
+                fragments=[_ChatMessageFragment(text=text)],
+            )
+            for message_type, text in messages
+        ]
+    )
+
+
+def test_glean_chat_error_message_is_an_error() -> None:
+    """The API reports a failed answer in an ERROR message, with HTTP 200."""
+    response = _typed_response(
+        ("CONTENT", "Refunds are allowed within 30 days, except"),
+        ("ERROR", "The model stopped responding."),
+    )
+
+    result = chat(_make_ctx(chat_return=response), message="refund policy?")
+
+    assert result["status"] == "error"
+    assert "The model stopped responding." in (result["error"] or "")
+    assert result["result"] is None
+
+
+def test_glean_chat_leaves_progress_updates_out_of_the_answer() -> None:
+    response = _typed_response(
+        ("UPDATE", "**Searching:** refunds"),
+        ("CONTENT", "Refunds are allowed within 30 days."),
+    )
+
+    result = chat(_make_ctx(chat_return=response), message="refund policy?")
+
+    assert result["result"]["answer"] == "Refunds are allowed within 30 days."
+
+
 def test_chat_result_model() -> None:
     cr = ChatResult(answer="hello", sources=[{"url": "http://example.com"}])
     assert cr.answer == "hello"
