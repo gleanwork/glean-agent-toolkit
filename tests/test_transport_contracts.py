@@ -18,6 +18,7 @@ from typing import Any
 
 from pytest_httpx import HTTPXMock
 
+from glean.agent_toolkit.context import GleanContext
 from glean.agent_toolkit.tools import chat
 from glean.agent_toolkit.tools.read_document import read_document
 from glean.agent_toolkit.tools.search import search
@@ -251,6 +252,76 @@ def test_chat_response_without_citations_yields_empty_sources(httpx_mock: HTTPXM
     assert result["status"] == "ok"
     assert result["result"]["answer"] == "I could not find anything relevant."
     assert result["result"]["sources"] == []
+
+
+def test_search_and_chat_preserve_user_scope(httpx_mock: HTTPXMock) -> None:
+    """Keep two explicit user contexts separate on the wire and in returned results."""
+    question = "What is on the roadmap?"
+    restricted_text = "The synthetic roadmap includes Project Juniper."
+    denied_text = "No accessible documents found."
+    document = {
+        "id": "synthetic-roadmap",
+        "title": "Synthetic Roadmap",
+        "url": "https://docs.example.test/roadmap",
+        "datasource": "gdrive",
+    }
+    httpx_mock.add_response(
+        method="POST",
+        url=SEARCH_URL,
+        json={
+            "results": [
+                {
+                    "title": document["title"],
+                    "url": document["url"],
+                    "document": document,
+                    "snippets": [{"text": restricted_text}],
+                }
+            ]
+        },
+    )
+    httpx_mock.add_response(method="POST", url=SEARCH_URL, json={"results": []})
+    for fragment in (
+        {"text": restricted_text, "citation": {"sourceDocument": document}},
+        {"text": denied_text},
+    ):
+        httpx_mock.add_response(
+            method="POST",
+            url=CHAT_URL,
+            json={
+                "messages": [
+                    {"author": "GLEAN_AI", "messageType": "CONTENT", "fragments": [fragment]}
+                ]
+            },
+        )
+
+    with (
+        GleanContext(api_token="allowed-test-token", server_url=BASE_URL) as allowed,
+        GleanContext(api_token="denied-test-token", server_url=BASE_URL) as denied,
+    ):
+        allowed_search = search(allowed, query=question)
+        denied_search = search(denied, query=question)
+        allowed_chat = chat(allowed, message=question)
+        denied_chat = chat(denied, message=question)
+
+    assert [
+        (str(request.url), request.headers["authorization"])
+        for request in httpx_mock.get_requests()
+    ] == [
+        (SEARCH_URL, "Bearer allowed-test-token"),
+        (SEARCH_URL, "Bearer denied-test-token"),
+        (CHAT_URL, "Bearer allowed-test-token"),
+        (CHAT_URL, "Bearer denied-test-token"),
+    ]
+    for result in (allowed_search, denied_search, allowed_chat, denied_chat):
+        assert result["status"] == "ok"
+
+    (search_hit,) = allowed_search["result"]["results"]
+    assert search_hit["document_id"] == document["id"]
+    assert search_hit["snippets"] == [restricted_text]
+    assert allowed_chat["result"]["answer"] == restricted_text
+    assert [source["url"] for source in allowed_chat["result"]["sources"]] == [document["url"]]
+    assert denied_search["result"]["results"] == []
+    assert denied_chat["result"] == {"answer": denied_text, "sources": []}
 
 
 # ---------------------------------------------------------------------------
